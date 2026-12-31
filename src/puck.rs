@@ -2,13 +2,13 @@ use crate::{Event, Sender, SleepClock};
 use std::{
     collections::HashMap,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, BufRead, BufReader},
     path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
 
-fn listen(mut file: File, slot: u8, tx: Sender) -> io::Result<()> {
+fn listen(file: File, slot: u8, tx: Sender) -> io::Result<()> {
     // Don't count the press used to power up as a second activation.
     let mut down = true;
     let mut pending = None;
@@ -20,12 +20,32 @@ fn listen(mut file: File, slot: u8, tx: Sender) -> io::Result<()> {
     let opened = Instant::now();
     // A slot can go offline while the host is asleep, without a disconnect report.
     let mut clock = SleepClock::now();
-    let mut buf = [0; 128];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut report = Vec::with_capacity(64);
+    'reports: loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
             return Ok(());
         }
+        // hid_dump_report prints "report (size 54) (numbered) =  42 ...".
+        let Some((size, data)) = line
+            .strip_prefix("report (size ")
+            .and_then(|line| line.split_once(") (numbered) = "))
+        else {
+            continue;
+        };
+        report.clear();
+        for byte in data.split_ascii_whitespace() {
+            let Ok(byte) = u8::from_str_radix(byte, 16) else {
+                continue 'reports;
+            };
+            report.push(byte);
+        }
+        if size.parse::<usize>() != Ok(report.len()) {
+            continue;
+        }
+        let report = report.as_slice();
         let now = Instant::now();
         if clock.resumed() {
             online = false;
@@ -36,7 +56,6 @@ fn listen(mut file: File, slot: u8, tx: Sender) -> io::Result<()> {
             pending = None;
             grip = None;
         }
-        let report = &buf[..n];
         if matches!(report, [0x79, 1]) {
             println!("puck slot {slot}: disconnected");
             online = false;
@@ -125,16 +144,20 @@ pub fn watch(tx: Sender) {
     let mut readers: HashMap<PathBuf, thread::JoinHandle<()>> = HashMap::new();
     loop {
         readers.retain(|_, t| !t.is_finished());
-        for entry in fs::read_dir("/sys/class/hidraw")
+        for entry in fs::read_dir("/sys/bus/hid/devices")
             .into_iter()
             .flatten()
             .flatten()
         {
-            let path = PathBuf::from("/dev").join(entry.file_name());
-            if readers.contains_key(&path) {
+            // Opening hid-steam's hidraw client removes the kernel gamepad.
+            // Observe the physical HID device before reports reach that client.
+            let path = PathBuf::from("/sys/kernel/debug/hid")
+                .join(entry.file_name())
+                .join("events");
+            if readers.contains_key(&path) || !entry.path().join("input").is_dir() {
                 continue;
             }
-            let Ok(info) = fs::read_to_string(entry.path().join("device/uevent")) else {
+            let Ok(info) = fs::read_to_string(entry.path().join("uevent")) else {
                 continue;
             };
             if !info.lines().any(|l| l == "HID_ID=0003:000028DE:00001304") {
@@ -152,8 +175,12 @@ pub fn watch(tx: Sender) {
             if !(2..=5).contains(&slot) {
                 continue;
             }
-            let Ok(file) = File::open(&path) else {
-                continue;
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(e) => {
+                    eprintln!("puck: cannot open {}: {e}", path.display());
+                    continue;
+                }
             };
             let sender = tx.clone();
             readers.insert(
